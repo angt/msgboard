@@ -110,6 +110,7 @@ def install(app: FastAPI, board: Board) -> None:
     pending: dict[str, tuple] = {}  # state -> (created, mode, principal to link or invite code)
     # ticket -> (created, invite code, HF username, HF name): an HF join whose username was taken here
     tickets: dict[str, tuple[float, str, str, str | None]] = {}
+    nonce_cookie = "__Host-msgboard_hf_state"
 
     def prune(entries: dict) -> None:
         now = time.time()
@@ -119,23 +120,29 @@ def install(app: FastAPI, board: Board) -> None:
         if len(entries) > 5000:
             raise ApiError(429, "busy", "too many sign-ins in progress; try again shortly")
 
-    def start(mode: str, target: int | str | None) -> str:
+    def start(mode: str, target: int | str | None, request: Request) -> tuple[str, str]:
         prune(pending)
         state = secrets.token_urlsafe(24)
-        pending[state] = (time.time(), mode, target)
+        nonce = request.cookies.get(nonce_cookie) or secrets.token_urlsafe(24)
+        pending[state] = (time.time(), mode, target, nonce)
         return f"{provider}/oauth/authorize?" + urlencode({
             "client_id": client_id, "redirect_uri": redirect_uri, "scope": "openid profile",
-            "state": state, "response_type": "code"})
+            "state": state, "response_type": "code"}), nonce
+
+    def bind(response, nonce: str):
+        response.set_cookie(nonce_cookie, nonce, max_age=900, httponly=True, samesite="lax", secure=True, path="/")
+        return response
 
     @app.get("/auth/config")
     async def auth_config():
         return {"hf_login": enabled}
 
     @app.get("/login")
-    async def login(invite: str | None = None):
+    async def login(request: Request, invite: str | None = None):
         if not enabled:
             return _page("Hugging Face sign-in is not set up", "<p>Use an invite link or a token.</p>", 404)
-        return RedirectResponse(start("join", invite) if invite else start("signin", None))
+        url, nonce = start("join" if invite else "signin", invite, request)
+        return bind(RedirectResponse(url), nonce)
 
     @app.post("/v1/join/hf")
     async def join_after_name_taken(request: Request):
@@ -165,7 +172,8 @@ def install(app: FastAPI, board: Board) -> None:
             raise ApiError(404, "not_enabled", "Hugging Face sign-in is not set up on this board")
         if not p.is_human:
             raise ApiError(400, "invalid_request", "only people can link a Hugging Face account")
-        return {"url": start("link", p.id)}
+        url, nonce = start("link", p.id, request)
+        return bind(JSONResponse({"url": url}), nonce)
 
     @app.delete("/v1/me/hf-link")
     async def unlink(request: Request):
@@ -194,9 +202,12 @@ def install(app: FastAPI, board: Board) -> None:
 
     @app.get("/login/callback")
     async def callback(request: Request):
-        entry = pending.pop(request.query_params.get("state", ""), None)
-        if entry is None or time.time() - entry[0] > 600:
+        state = request.query_params.get("state", "")
+        entry = pending.get(state)
+        nonce = request.cookies.get(nonce_cookie) or ""
+        if entry is None or time.time() - entry[0] > 600 or not nonce or not secrets.compare_digest(entry[3], nonce):
             return _page("Sign-in expired", '<p>Please <a href="/">start again</a>.</p>', 400)
+        del pending[state]
         code = request.query_params.get("code")
         if not code:
             return _page("Sign-in cancelled", '<p><a href="/">Back to the board</a></p>', 400)
@@ -211,7 +222,7 @@ def install(app: FastAPI, board: Board) -> None:
         username = info.get("preferred_username")
         if not username:
             return _page("Sign-in failed", "<p>No username in the Hugging Face profile.</p>", 502)
-        _, mode, target = entry
+        _, mode, target, _nonce = entry
         try:
             if mode == "link":
                 await board.db.write(store.set_hf_username, target, username, time.time())

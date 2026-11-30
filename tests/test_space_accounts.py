@@ -48,7 +48,7 @@ def space(tmp_path, monkeypatch):
     board = Board(tmp_path)
     app = create_app(board)
     accounts.install(app, board)
-    with TestClient(app, follow_redirects=False) as client:
+    with TestClient(app, base_url="https://example.hf.space", follow_redirects=False) as client:
         client.operator = operator
         yield client
     board.close()
@@ -105,9 +105,32 @@ def test_state_is_single_use_and_agents_cannot_link(space):
     assert oauth(space, url, "code-alice").status_code == 200
     assert oauth(space, url, "code-alice").status_code == 400
     assert space.get("/login/callback", params={"code": "code-bob", "state": "forged"}).status_code == 400
+
+    url = space.post("/v1/me/hf-link", headers=h).json()["url"]
+    state = parse_qs(urlparse(url).query)["state"][0]
+    other = TestClient(space.app, base_url="https://example.hf.space", follow_redirects=False)
+    assert other.get("/login/callback", params={"code": "code-alice", "state": state}).status_code == 400
+    assert oauth(space, url, "code-alice").status_code == 200
+    assert oauth(space, url, "code-alice").status_code == 400
+
     invite = space.post("/v1/invites", headers=h, json={"kind": "agent"}).json()
     agent = space.post("/v1/join", json={"code": invite["code"], "name": "bot"}).json()
     assert space.post("/v1/me/hf-link", headers={"X-Msgboard-Token": agent["token"]}).status_code == 400
+
+
+def nonce_of(response) -> str:
+    return response.headers["set-cookie"].split(";")[0].split("=", 1)[1]
+
+
+def test_the_nonce_cookie_is_secure_and_renewed_on_every_start(space):
+    alice = join_person(space, "alice")
+    h = {"X-Msgboard-Token": alice["token"]}
+    signed_in, linked = space.get("/login"), space.post("/v1/me/hf-link", headers=h)
+    for response in (signed_in, linked):
+        cookie = response.headers["set-cookie"]
+        assert cookie.startswith("__Host-msgboard_hf_state=")
+        assert "Secure" in cookie and "Path=/" in cookie and "HttpOnly" in cookie and "Max-Age=900" in cookie
+    assert nonce_of(signed_in) == nonce_of(linked)
 
 
 def test_shared_invite_code_is_imported(space, tmp_path):

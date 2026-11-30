@@ -1848,6 +1848,7 @@ async function boot() {
   if (location.hash === "#activity") return openActivity();
   if (/^#(?:tasks|queue)(?:\/[^/]+)?$/.test(location.hash) && state.me.identity_type === "user") return openTasks(location.hash.split("/")[1] || null);
   if (location.hash === "#analytics" && canAnalytics()) return openAnalytics();
+  if (location.hash === "#hf-link") return startHfLink();   // the tab the framed board opened to link HF
   if (/^#(msg|file)\//.test(location.hash)) {   // a shared link: open a channel first, then the message or file
     const first = state.channels.find((c) => c.name === store.get("channel")) || state.channels.find((c) => c.kind !== "dm") || state.channels[0];
     const target = location.hash;
@@ -5120,6 +5121,21 @@ function profileSuspend(p) {
   return `<div class="actions-row"><span class="small">Suspended ${fmtDate(s.at)}${s.by ? ` by ${esc(nameOf(s.by))}` : ""}: ${why}</span>
     ${s.via ? "" : `<button class="linkish" id="prof-unsuspend">Unsuspend</button>`}</div>`;
 }
+// Linking starts from a top-level board tab. Inside a frame the nonce cookie the board sets is
+// cross-site, so the browser drops it and the callback reports an expired sign-in.
+async function startHfLink() {
+  if (!$("pic-note")) {                       // the note belongs to the profile panel: show it before starting
+    await openProfile(state.me.id);
+    if (!$("pic-note")) return;               // the profile did not load
+  }
+  $("pic-note").textContent = "Opening Hugging Face…";
+  try {
+    location.href = (await api("POST", "/me/hf-link")).url;
+  } catch (e) {
+    $("pic-note").textContent = e.message;
+    openProfile(state.me.id);
+  }
+}
 async function openProfile(id) {
   closeWho();
   state.panel = { type: "profile", id };
@@ -5256,11 +5272,10 @@ async function openProfile(id) {
   if ($("prof-unsuspend")) $("prof-unsuspend").onclick = () => api("POST", `/principals/${p.id}/unsuspend`)
     .then(() => { state.people = null; openProfile(p.id); }).catch((e) => { $("pic-note").textContent = e.message; });
   if ($("admin-signin")) $("admin-signin").onclick = () => signinLink(p.id, nameOf(p)).catch((e) => { $("pic-note").textContent = e.message; });
-  if ($("hf-link")) $("hf-link").onclick = async () => {
-    try {
-      const r = await api("POST", "/me/hf-link");
-      if (window.self !== window.top) window.open(r.url, "_blank"); else location.href = r.url;
-    } catch (e) { $("pic-note").textContent = e.message; }
+  if ($("hf-link")) $("hf-link").onclick = () => {
+    if (window.self !== window.top)
+      return window.open(location.origin + location.pathname + "#hf-link", "_blank");   // the start must be first-party
+    return startHfLink();
   };
   if ($("hf-unlink")) $("hf-unlink").onclick = async () => { await api("DELETE", "/me/hf-link"); openProfile(p.id); };
 }
